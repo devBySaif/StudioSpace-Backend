@@ -302,6 +302,7 @@ app.post("/api/bookings", requireInternalApiKey, async (req, res) => {
   }
 });
 
+//patch api to cancel a booking, only if the booking is still pending or confirmed and the start time is in the future
 app.patch(
   "/api/bookings/:id/cancel",
   requireInternalApiKey,
