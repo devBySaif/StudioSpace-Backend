@@ -3,6 +3,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { timingSafeEqual } from "node:crypto";
 import { MongoClient, ObjectId } from "mongodb";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,6 +17,7 @@ const port = 8000;
 
 const mongoUri = process.env.MONGODB_URI;
 const studioApiSecret = process.env.STUDIO_API_SECRET;
+const clientUrl = process.env.CLIENT_URL;
 
 if (!mongoUri) {
   throw new Error("MONGODB_URI is required in the backend environment.");
@@ -24,6 +26,18 @@ if (!mongoUri) {
 if (!studioApiSecret) {
   throw new Error("STUDIO_API_SECRET is required in the backend environment.");
 }
+
+if (!clientUrl) {
+  throw new Error("CLIENT_URL is required in the backend environment.");
+}
+
+let jwksUrl;
+try {
+  jwksUrl = new URL("/api/auth/jwks", clientUrl);
+} catch {
+  throw new Error("CLIENT_URL must be an absolute URL.");
+}
+const JWKS = createRemoteJWKSet(jwksUrl);
 
 const client = new MongoClient(mongoUri);
 export const database = client.db("StudioSpace");
@@ -50,6 +64,28 @@ function requireInternalApiKey(req, res, next) {
   }
 
   next();
+}
+
+async function verifyToken(req, res, next) {
+  const authorization = req.get("authorization") ?? "";
+  const [scheme, token, ...extra] = authorization.trim().split(/\s+/);
+
+  if (scheme !== "Bearer" || !token || extra.length > 0) {
+    return res.status(401).json({ error: "A valid Bearer token is required." });
+  }
+
+  try {
+    const { payload } = await jwtVerify(token, JWKS);
+    if (typeof payload.sub !== "string" || !payload.sub) {
+      return res.status(401).json({ error: "The Bearer token has no user identity." });
+    }
+
+    req.auth = { userId: payload.sub };
+    return next();
+  } catch (error) {
+    console.error("Failed to verify Better Auth JWT.", error);
+    return res.status(401).json({ error: "The Bearer token is invalid or expired." });
+  }
 }
 
 function parseStudioDetails(body) {
@@ -130,10 +166,9 @@ app.get("/", (req, res) => {
   res.send("Hello World from PH..");
 });
 
-app.post("/api/studios", requireInternalApiKey, async (req, res) => {
+app.post("/api/studios", requireInternalApiKey, verifyToken, async (req, res) => {
   const details = parseStudioDetails(req.body);
-  const hostUserId =
-    typeof req.body?.hostUserId === "string" ? req.body.hostUserId.trim() : "";
+  const hostUserId = req.auth.userId;
   const hostName =
     typeof req.body?.hostName === "string"
       ? req.body.hostName.trim().slice(0, 120)
@@ -168,16 +203,15 @@ app.post("/api/studios", requireInternalApiKey, async (req, res) => {
   }
 });
 
-app.patch("/api/studios/:id", requireInternalApiKey, async (req, res) => {
+app.patch("/api/studios/:id", requireInternalApiKey, verifyToken, async (req, res) => {
   if (!ObjectId.isValid(req.params.id)) {
     return res.status(400).json({ error: "Invalid studio id." });
   }
 
   const details = parseStudioDetails(req.body);
-  const hostUserId =
-    typeof req.body?.hostUserId === "string" ? req.body.hostUserId.trim() : "";
+  const hostUserId = req.auth.userId;
 
-  if (!details || !hostUserId) {
+  if (!details) {
     return res
       .status(400)
       .json({ error: "Check the required studio fields and try again." });
@@ -202,16 +236,12 @@ app.patch("/api/studios/:id", requireInternalApiKey, async (req, res) => {
   }
 });
 
-app.delete("/api/studios/:id", requireInternalApiKey, async (req, res) => {
+app.delete("/api/studios/:id", requireInternalApiKey, verifyToken, async (req, res) => {
   if (!ObjectId.isValid(req.params.id)) {
     return res.status(400).json({ error: "Invalid studio id." });
   }
 
-  const hostUserId =
-    typeof req.body?.hostUserId === "string" ? req.body.hostUserId.trim() : "";
-  if (!hostUserId) {
-    return res.status(400).json({ error: "Studio owner is required." });
-  }
+  const hostUserId = req.auth.userId;
 
   try {
     const result = await database.collection("studios").deleteOne({
@@ -232,10 +262,9 @@ app.delete("/api/studios/:id", requireInternalApiKey, async (req, res) => {
   }
 });
 
-app.post("/api/bookings", requireInternalApiKey, async (req, res) => {
+app.post("/api/bookings", requireInternalApiKey, verifyToken, async (req, res) => {
   const body = req.body;
-  const userId =
-    typeof body?.userId === "string" ? body.userId.trim() : "";
+  const userId = req.auth.userId;
   const userName =
     typeof body?.userName === "string" ? body.userName.trim().slice(0, 120) : "";
   const userEmail =
@@ -252,6 +281,9 @@ app.post("/api/bookings", requireInternalApiKey, async (req, res) => {
     !ObjectId.isValid(studioId) ||
     !startsAt ||
     Number.isNaN(startsAt.getTime()) ||
+    startsAt.getUTCMinutes() % 15 !== 0 ||
+    startsAt.getUTCSeconds() !== 0 ||
+    startsAt.getUTCMilliseconds() !== 0 ||
     startsAt.getTime() <= Date.now() ||
     startsAt.getTime() > Date.now() + 365 * 24 * 60 * 60 * 1000 ||
     !Number.isInteger(durationHours) ||
@@ -272,7 +304,36 @@ app.post("/api/bookings", requireInternalApiKey, async (req, res) => {
       return res.status(400).json({ error: "You cannot book your own studio." });
     }
 
+    const bookings = database.collection("bookings");
+    const endsAt = new Date(
+      startsAt.getTime() + durationHours * 60 * 60 * 1000,
+    );
+    const possibleConflicts = await bookings
+      .find({
+        studioId,
+        status: { $in: ["pending", "confirmed"] },
+        startsAt: { $lt: endsAt },
+      })
+      .project({ startsAt: 1, durationHours: 1 })
+      .toArray();
+    const hasConflictingBooking = possibleConflicts.some((existing) => {
+      const existingStart = new Date(existing.startsAt).getTime();
+      const existingDuration = Number(existing.durationHours);
+      return (
+        !Number.isFinite(existingStart) ||
+        !Number.isFinite(existingDuration) ||
+        existingStart + existingDuration * 60 * 60 * 1000 > startsAt.getTime()
+      );
+    });
+
+    if (hasConflictingBooking) {
+      return res.status(409).json({
+        error: "This studio is already booked for part of that time. Choose another slot.",
+      });
+    }
+
     const hourlyRate = Number(studio.hourlyRate);
+    const slotDurationMs = 15 * 60 * 1000;
     const booking = {
       studioId,
       studioTitle: studio.title,
@@ -283,18 +344,34 @@ app.post("/api/bookings", requireInternalApiKey, async (req, res) => {
       userName,
       userEmail,
       startsAt,
+      slotStarts: Array.from(
+        { length: durationHours * 4 },
+        (_, index) =>
+          new Date(startsAt.getTime() + index * slotDurationMs),
+      ),
       durationHours,
       hourlyRate,
       totalPrice: hourlyRate * durationHours,
       status: "confirmed",
       createdAt: new Date(),
     };
-    const result = await database.collection("bookings").insertOne(booking);
+    const result = await bookings.insertOne(booking);
 
     return res
       .status(201)
       .json({ booking: { id: result.insertedId.toString() } });
   } catch (error) {
+    if (
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === 11000
+    ) {
+      return res.status(409).json({
+        error: "This studio is already booked for part of that time. Choose another slot.",
+      });
+    }
+
     console.error("Failed to create booking.", error);
     return res
       .status(500)
@@ -306,16 +383,13 @@ app.post("/api/bookings", requireInternalApiKey, async (req, res) => {
 app.patch(
   "/api/bookings/:id/cancel",
   requireInternalApiKey,
+  verifyToken,
   async (req, res) => {
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ error: "Invalid booking id." });
     }
 
-    const userId =
-      typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
-    if (!userId) {
-      return res.status(400).json({ error: "Booking owner is required." });
-    }
+    const userId = req.auth.userId;
 
     try {
       const result = await database.collection("bookings").updateOne(
@@ -325,7 +399,10 @@ app.patch(
           status: { $in: ["pending", "confirmed"] },
           startsAt: { $gt: new Date() },
         },
-        { $set: { status: "cancelled", cancelledAt: new Date() } },
+        {
+          $set: { status: "cancelled", cancelledAt: new Date() },
+          $unset: { slotStarts: "" },
+        },
       );
 
       if (!result.matchedCount) {
@@ -346,6 +423,20 @@ app.patch(
 
 export async function connectToMongoDB() {
   await client.connect();
+  await database.collection("bookings").createIndex(
+    { studioId: 1, slotStarts: 1 },
+    {
+      unique: true,
+      partialFilterExpression: {
+        slotStarts: { $exists: true },
+      },
+      name: "unique_active_studio_booking_slots",
+    },
+  );
+  await database.collection("bookings").createIndex(
+    { studioId: 1, status: 1, startsAt: 1 },
+    { name: "studio_booking_conflict_lookup" },
+  );
   console.log(`Connected to MongoDB database "${database.databaseName}".`);
   return database;
 }
