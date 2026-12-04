@@ -171,6 +171,28 @@ function parseStudioDetails(body) {
   };
 }
 
+let mongoConnectionPromise;
+
+function ensureMongoConnection() {
+  if (!mongoConnectionPromise) {
+    mongoConnectionPromise = connectToMongoDB();
+  }
+
+  return mongoConnectionPromise;
+}
+
+// Vercel starts the HTTP server for us. Connect lazily when an API request
+// arrives instead of starting an Express listener with app.listen().
+app.use("/api", async (req, res, next) => {
+  try {
+    await ensureMongoConnection();
+    next();
+  } catch (error) {
+    console.error("Failed to connect to MongoDB.", error);
+    res.status(503).json({ error: "Database is unavailable. Please try again." });
+  }
+});
+
 app.get("/", (req, res) => {
   res.send("Hello World from PH..");
 });
@@ -450,13 +472,6 @@ export async function connectToMongoDB() {
   return database;
 }
 
-connectToMongoDB()
-  .then(() => {
-    app.listen(port, () => {
-      console.log(`Example app listening on port ${port}`);
-    });
-  })
-  .catch((error) => {
-    console.error("Failed to connect to MongoDB.", error);
-    process.exitCode = 1;
-  });
+// Vercel invokes this exported Express app as a serverless function.
+// Do not call app.listen() here: that is only for a long-running local server.
+export default app;
