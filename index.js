@@ -13,11 +13,16 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "32kb" }));
 
-const port = 8000;
+const port = Number(process.env.PORT) || 8000;
 
 const mongoUri = process.env.MONGODB_URI;
 const studioApiSecret = process.env.STUDIO_API_SECRET;
-const clientUrl = process.env.CLIENT_URL;
+const clientUrl =
+  process.env.CLIENT_URL ||
+  process.env.BETTER_AUTH_URL ||
+  (process.env.NODE_ENV === "production"
+    ? undefined
+    : "http://localhost:3000");
 
 if (!mongoUri) {
   throw new Error("MONGODB_URI is required in the backend environment.");
@@ -28,14 +33,18 @@ if (!studioApiSecret) {
 }
 
 if (!clientUrl) {
-  throw new Error("CLIENT_URL is required in the backend environment.");
+  throw new Error(
+    "CLIENT_URL (or BETTER_AUTH_URL) is required in the backend environment.",
+  );
 }
 
 let jwksUrl;
 try {
   jwksUrl = new URL("/api/auth/jwks", clientUrl);
 } catch {
-  throw new Error("CLIENT_URL must be an absolute URL.");
+  throw new Error(
+    "CLIENT_URL must be an absolute URL, such as http://localhost:3000.",
+  );
 }
 const JWKS = createRemoteJWKSet(jwksUrl);
 
